@@ -37,6 +37,7 @@ import (
 	"github.com/prebid/prebid-server/v4/errortypes"
 	"github.com/prebid/prebid-server/v4/metrics"
 	"github.com/prebid/prebid-server/v4/openrtb_ext"
+	"github.com/prebid/prebid-server/v4/util/egress"
 	"github.com/prebid/prebid-server/v4/util/jsonutil"
 	"golang.org/x/net/context/ctxhttp"
 )
@@ -84,6 +85,8 @@ type bidRequestOptions struct {
 type extraBidderRespInfo struct {
 	respProcessingStartTime time.Time
 	seatNonBidBuilder       SeatNonBidBuilder
+	// callTimings has one entry per HTTP call that got a response.
+	callTimings []openrtb_ext.ExtBidderCallTiming
 }
 
 type extraAuctionResponseInfo struct {
@@ -280,6 +283,9 @@ func (bidder *BidderAdapter) requestBid(ctx context.Context, bidderRequest Bidde
 	// even if the timeout occurs sometime halfway through.
 	for i := 0; i < dataLen; i++ {
 		httpInfo := <-responseChannel
+		if httpInfo.timing != nil {
+			extraRespInfo.callTimings = append(extraRespInfo.callTimings, *httpInfo.timing)
+		}
 		// If this is a test bid, capture debugging info from the requests.
 		// Write debug data to ext in case if:
 		// - headerDebugAllowed (debug override header specified correct) - it overrides all other debug restrictions
@@ -557,9 +563,22 @@ func makeExt(httpInfo *httpCallInfo) *openrtb_ext.ExtHttpCall {
 		ext.RequestBody = string(httpInfo.request.Body)
 		ext.RequestHeaders = filterHeader(httpInfo.request.Headers)
 
-		if httpInfo.err == nil && httpInfo.response != nil {
+		// Upstream fills these only when err == nil, so a bidder's 4xx/5xx showed up
+		// with no status, body or headers: a bare uri, indistinguishable from a
+		// timeout. doRequestImpl returns a response alongside an error only for a bad
+		// status (a BadServerResponse); transport errors, timeouts and a failed body
+		// read come back with no response. So "has a response" is exactly "the bidder
+		// answered", and the debug output now says what it answered (bidotter fork).
+		if httpInfo.response != nil {
 			ext.ResponseBody = string(httpInfo.response.Body)
 			ext.Status = httpInfo.response.StatusCode
+			// A bidder that no-bids with an empty 204 often says why only in a header
+			// (a reason or error code, a 429's Retry-After), which upstream's debug
+			// output drops. Cloned, so the debug copy never aliases the adapter's map.
+			// Only reached with debug on: makeExt is called only when HttpCalls are kept.
+			if len(httpInfo.response.Headers) > 0 {
+				ext.ResponseHeaders = httpInfo.response.Headers.Clone()
+			}
 		}
 	}
 
@@ -613,7 +632,8 @@ func (bidder *BidderAdapter) doRequestImpl(ctx context.Context, req *adapters.Re
 	}
 
 	httpCallStart := time.Now()
-	httpResp, err := ctxhttp.Do(ctx, bidder.Client, httpReq)
+	timer := newCallTimer(httpCallStart)
+	httpResp, err := ctxhttp.Do(timer.trace(ctx), bidder.Client, httpReq)
 	if err != nil {
 		bidder.logHealthCheck(false)
 		if errors.Is(err, context.DeadlineExceeded) {
@@ -629,7 +649,7 @@ func (bidder *BidderAdapter) doRequestImpl(ctx context.Context, req *adapters.Re
 				// and cannot delay processing. We don't do anything result, as there is not much
 				// we can do about a timeout notification failure. We do not want to get stuck in
 				// a loop of trying to report timeouts to the timeout notifications.
-				go bidder.doTimeoutNotification(tb, req, logger)
+				go bidder.doTimeoutNotification(egress.MarkFrom(ctx), tb, req, logger)
 			}
 		}
 		return &httpCallInfo{
@@ -658,6 +678,7 @@ func (bidder *BidderAdapter) doRequestImpl(ctx context.Context, req *adapters.Re
 
 	bidder.logHealthCheck(true)
 	bidder.me.RecordBidderServerResponseTime(time.Since(httpCallStart))
+	timing := timer.snapshot(httpResp.StatusCode)
 	return &httpCallInfo{
 		request: req,
 		response: &adapters.ResponseData{
@@ -665,12 +686,13 @@ func (bidder *BidderAdapter) doRequestImpl(ctx context.Context, req *adapters.Re
 			Body:       respBody,
 			Headers:    httpResp.Header,
 		},
-		err: err,
+		err:    err,
+		timing: &timing,
 	}
 }
 
-func (bidder *BidderAdapter) doTimeoutNotification(timeoutBidder adapters.TimeoutBidder, req *adapters.RequestData, logger util.LogMsg) {
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+func (bidder *BidderAdapter) doTimeoutNotification(mark int, timeoutBidder adapters.TimeoutBidder, req *adapters.RequestData, logger util.LogMsg) {
+	ctx, cancel := context.WithTimeout(egress.WithMark(context.Background(), mark), 200*time.Millisecond)
 	defer cancel()
 
 	toReq, errMakeTimeoutNotification := timeoutBidder.MakeTimeoutNotification(req)
@@ -724,6 +746,8 @@ type httpCallInfo struct {
 	request  *adapters.RequestData
 	response *adapters.ResponseData
 	err      error
+	// timing is set when the call got a response and its body was read.
+	timing *openrtb_ext.ExtBidderCallTiming
 }
 
 // This function adds an httptrace.ClientTrace object to the context so, if connection with the bidder

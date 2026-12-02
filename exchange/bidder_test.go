@@ -358,7 +358,7 @@ func TestRequestBidRemovesSensitiveHeaders(t *testing.T) {
 	assert.Empty(t, errs)
 	assert.Len(t, seatBids, 1)
 	assert.False(t, extraBidderRespInfo.respProcessingStartTime.IsZero())
-	assert.ElementsMatch(t, seatBids[0].HttpCalls, expectedHttpCalls)
+	assert.ElementsMatch(t, withoutResponseHeaders(t, seatBids[0].HttpCalls), expectedHttpCalls)
 }
 
 func TestSetGPCHeader(t *testing.T) {
@@ -412,7 +412,7 @@ func TestSetGPCHeader(t *testing.T) {
 	assert.Empty(t, errs)
 	assert.Len(t, seatBids, 1)
 	assert.False(t, extraBidderRespInfo.respProcessingStartTime.IsZero())
-	assert.ElementsMatch(t, seatBids[0].HttpCalls, expectedHttpCall)
+	assert.ElementsMatch(t, withoutResponseHeaders(t, seatBids[0].HttpCalls), expectedHttpCall)
 }
 
 func TestSetGPCHeaderNil(t *testing.T) {
@@ -464,7 +464,7 @@ func TestSetGPCHeaderNil(t *testing.T) {
 	assert.Empty(t, errs)
 	assert.Len(t, seatBids, 1)
 	assert.False(t, extraBidderRespInfo.respProcessingStartTime.IsZero())
-	assert.ElementsMatch(t, seatBids[0].HttpCalls, expectedHttpCall)
+	assert.ElementsMatch(t, withoutResponseHeaders(t, seatBids[0].HttpCalls), expectedHttpCall)
 }
 
 // TestMultiBidder makes sure all the requests get sent, and the responses processed.
@@ -1348,6 +1348,8 @@ func TestMakeExt(t *testing.T) {
 			},
 		},
 		{
+			// bidotter fork: a response that came with an error (a bad status) keeps its
+			// status and body; upstream dropped both.
 			description: "Request & Response - Error",
 			given: &httpCallInfo{
 				err: errors.New("error"),
@@ -1365,6 +1367,8 @@ func TestMakeExt(t *testing.T) {
 				Uri:            "requestUri",
 				RequestBody:    "requestBody",
 				RequestHeaders: map[string][]string{"Key1": {"value1", "value2"}},
+				ResponseBody:   "responseBody",
+				Status:         999,
 			},
 		},
 		{
@@ -2213,7 +2217,7 @@ func TestTimeoutNotificationOff(t *testing.T) {
 	if tb, ok := bidder.Bidder.(adapters.TimeoutBidder); !ok {
 		t.Error("Failed to cast bidder to a TimeoutBidder")
 	} else {
-		bidder.doTimeoutNotification(tb, &adapters.RequestData{}, logger.Warnf)
+		bidder.doTimeoutNotification(0, tb, &adapters.RequestData{}, logger.Warnf)
 	}
 }
 
